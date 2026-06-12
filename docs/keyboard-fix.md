@@ -8,7 +8,40 @@ Xiaomi Book Pro 14 2026 在 Linux 下存在键盘失灵问题，具体表现为:
 
 具体原因是: 键盘在 Linux 下被 `i8042` 驱动接管，然而 Linux 驱动仅通过 command byte 的 KBDDIS 位控制键盘启用，不会发送 0xAE（Enable Keyboard Interface）命令，然而小米 EC 固不响应 command byte 方式，需要显式 0xAE 命令。
 
-因此解决方法是手动发送 0xAE 到端口 0x64 + 0xF4 到端口 0x60 激活内置键盘。
+## 修复方法
+
+通过内核参数让 `i8042` / `atkbd` 驱动跳过会让 EC 进入失灵状态的初始化命令序列：
+
+| 参数 | 作用 |
+|:--:|:--|
+| `i8042.nopnp` | 不通过 ACPI PnP 探测 PS/2 控制器，直接使用传统的 `0x60` / `0x64` 端口 |
+| `i8042.dumbkbd=1` | 将键盘视为“哑”设备，驱动只读取数据而不向键盘发送控制命令，避免键盘被置于 EC 无法恢复的禁用状态 |
+
+编辑 `/etc/default/grub`，在 `GRUB_CMDLINE_LINUX` 中追加这两个参数：
+
+```bash
+GRUB_CMDLINE_LINUX="... i8042.nopnp i8042.dumbkbd=1"
+```
+
+对于使用 BLS 启动项的发行版（如 Fedora，`GRUB_ENABLE_BLSCFG=true`），还需用 `grubby` 将参数应用到已安装的内核：
+
+```bash
+sudo grubby --update-kernel=ALL --args="i8042.nopnp i8042.dumbkbd=1"
+```
+
+其他发行版则重新生成 GRUB 配置：
+
+```bash
+sudo grub2-mkconfig -o /boot/grub2/grub.cfg
+```
+
+重启后参数生效，开机和休眠唤醒后键盘均可正常工作。
+
+注意：`i8042.dumbkbd=1` 会让内核不再向键盘发送命令，因此 CapsLock 等键盘 LED 将不受内核控制。
+
+## 替代方案: 手动端口写入
+
+如果不便重启，或不想修改内核参数，也可以在键盘失灵后手动发送 0xAE 到端口 0x64 + 0xF4 到端口 0x60 激活内置键盘。
 
 两个端口作用如下:
 
@@ -22,103 +55,7 @@ Xiaomi Book Pro 14 2026 在 Linux 下存在键盘失灵问题，具体表现为:
 1. **启用键盘接口**：向命令端口 `0x64` 写入 `0xAE`（Enable Keyboard Interface），使 PS/2 控制器重新开启键盘通道
 2. **启用按键扫描**：向数据端口 `0x60` 写入 `0xF4`（Enable Scanning），通知键盘开始扫描按键输入
 
-## 修复方法
-
-可以使用你喜欢的编程方式实现上面的命令发送，并设置在开机 / 休眠唤醒时自动执行即可，比如下面的 Rust 代码:
-
-```rust
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::thread::sleep;
-use std::time::Duration;
-
-fn main() {
-    let mut f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/port")
-        .expect("Failed to open /dev/port (need root)");
-
-    // Send 0xAE (Enable Keyboard Interface) to command port 0x64
-    f.seek(SeekFrom::Start(0x64)).unwrap();
-    f.write_all(&[0xAE]).unwrap();
-    sleep(Duration::from_millis(100));
-
-    // Send 0xF4 (Enable Scanning) to data port 0x60
-    f.seek(SeekFrom::Start(0x60)).unwrap();
-    f.write_all(&[0xF4]).unwrap();
-    sleep(Duration::from_millis(100));
-
-    // Read status
-    f.seek(SeekFrom::Start(0x64)).unwrap();
-    let mut buf = [0u8; 1];
-    f.read_exact(&mut buf).unwrap();
-    println!("status: {:#04x}", buf[0]);
-}
-```
-
-
-运行成功后会输出 PS/2 控制器状态寄存器的值，键盘应立即恢复工作。
-
-### 设置 Systemd 服务自动启用键盘
-
-将编译好的二进制文件复制到系统路径：
-
-```bash
-sudo cp target/release/fix-keyboard /usr/local/bin/
-```
-
-#### 开机启动
-
-创建 systemd 服务文件 `/etc/systemd/system/fix-keyboard.service`：
-
-```ini
-[Unit]
-Description=Fix Xiaomi Book Pro keyboard (re-enable PS/2 interface)
-After=multi-user.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/fix-keyboard
-
-[Install]
-WantedBy=multi-user.target
-```
-
-启用服务：
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable fix-keyboard.service
-```
-
-#### 休眠恢复后启动
-
-创建 `/etc/systemd/system/fix-keyboard-resume.service`：
-
-```ini
-[Unit]
-Description=Fix Xiaomi Book Pro keyboard after resume
-After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/fix-keyboard
-
-[Install]
-WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
-```
-
-启用服务：
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable fix-keyboard-resume.service
-```
-
-## 替代方案
-
-如果不想用 Rust 工具，也可以直接使用 Python 脚本实现相同功能：
+可以使用 Python 脚本实现：
 
 ```python
 #!/usr/bin/env python3
@@ -148,6 +85,6 @@ sudo python3 fix-keyboard.py
 
 ## 注意事项
 
-- 此方案为临时缓解措施，只有通过小米更新 EC 固件或者 Linux 上游更新驱动代码才能彻底解决
-- 工具需要 root 权限才能访问 `/dev/port`
+- 以上方案均为临时缓解措施，只有通过小米更新 EC 固件或者 Linux 上游更新驱动代码才能彻底解决
+- 手动端口写入方案需要 root 权限才能访问 `/dev/port`
 - 如果内核未启用 `/dev/port`，需要确保内核配置中 `CONFIG_DEVPORT=y`
